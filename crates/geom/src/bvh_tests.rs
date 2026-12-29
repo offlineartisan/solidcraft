@@ -384,3 +384,250 @@ fn nearest_boxes_meets_the_items_as_sorting_every_gap_does() {
     let one = [Aabb3 { min: Vec3::ZERO, max: Vec3::new(1.0, 1.0, 1.0) }];
     assert_eq!(Bvh::new(&one).nearest_boxes(&one, Aabb3::EMPTY).next_within(f64::INFINITY), None);
 }
+
+#[test]
+fn small_stack_preserves_lifo_order_across_inline_and_overflow_storage() {
+    let mut stack = SmallStack::<usize, 4>::new(0);
+    assert_eq!(stack.pop(), None);
+    for i in 0..12 {
+        stack.push(i);
+    }
+    for i in (6..12).rev() {
+        assert_eq!(stack.pop(), Some(i));
+    }
+    for i in 100..106 {
+        stack.push(i);
+    }
+    for i in (100..106).rev() {
+        assert_eq!(stack.pop(), Some(i));
+    }
+    for i in (0..6).rev() {
+        assert_eq!(stack.pop(), Some(i));
+    }
+    assert_eq!(stack.pop(), None);
+}
+
+#[test]
+fn deep_trees_past_inline_stack_capacity_traverse_without_loss() {
+    // Build a left-leaning binary chain deeper than both `RAY_STACK` (32) and `TRAVERSAL_STACK`
+    // (64): root is node 0 (children 1, 2); each odd node `2*level - 1` continues down to
+    // `2*level + 1` (left) and holds a leaf at `2*level + 2` (right), pushing > TRAVERSAL_STACK
+    // right-sibling entries onto the stack at once.
+    let depth = TRAVERSAL_STACK + 10;
+    let hi = f64::from(depth as u32 + 1);
+    let mut nodes = vec![Node { bounds: Aabb3::EMPTY, first: 0, count: 0 }; depth * 2 + 1];
+    for level in 0..depth {
+        let parent = if level == 0 { 0 } else { level * 2 - 1 };
+        let left = level * 2 + 1;
+        let right = level * 2 + 2;
+        let lo = f64::from(level as u32);
+        nodes[parent] = Node { bounds: Aabb3 { min: Vec3::new(0.0, 0.0, lo), max: Vec3::new(1.0, 1.0, hi) }, first: left as u32, count: 0 };
+        nodes[right] = Node { bounds: Aabb3 { min: Vec3::new(0.0, 0.0, lo), max: Vec3::new(1.0, 1.0, lo + 1.0) }, first: level as u32, count: 1 };
+    }
+    let last_z = f64::from(depth as u32);
+    nodes[depth * 2 - 1] =
+        Node { bounds: Aabb3 { min: Vec3::new(0.0, 0.0, last_z), max: Vec3::new(1.0, 1.0, last_z + 1.0) }, first: depth as u32, count: 1 };
+    let bvh = Bvh { nodes, order: (0..=depth as u32).collect() };
+
+    let mut visited = Vec::new();
+    bvh.visit(|_| true, |i| visited.push(i));
+    assert_eq!(visited.len(), depth + 1, "visit must reach every leaf past inline stack cap");
+    assert_eq!(visited.first().copied(), Some(depth as u32));
+    assert_eq!(visited.last().copied(), Some(0));
+
+    // Ray along -Z enters deepest leaf (first on stack-descend) last and hits item 0 at z = 0.5
+    // while keeping all `depth` siblings on the stack (exceeding `RAY_STACK`).
+    let o = Vec3::new(0.5, 0.5, f64::from(depth as u32) + 5.0);
+    let d = Vec3::new(0.0, 0.0, -1.0);
+    let hit_fn = |i: u32| if i == 0 { Some(f64::from(depth as u32) + 4.5) } else { None };
+    assert_eq!(bvh.nearest(o, d, hit_fn), Some((f64::from(depth as u32) + 4.5, 0)));
+    let mut budget = 10_000;
+    assert_eq!(bvh.nearest_bounded(o, d, &mut budget, hit_fn).unwrap(), Some((f64::from(depth as u32) + 4.5, 0)));
+
+    // Pair traversal over two deep chains exceeds `TRAVERSAL_STACK`.
+    let mut pairs = 0usize;
+    bvh.visit_pairs(
+        &bvh,
+        |a, b| box_gap(a, b) == 0.0,
+        |i, j| {
+            if i == j {
+                pairs += 1;
+            }
+        },
+    );
+    assert_eq!(pairs, depth + 1);
+
+    // Point-cloud traversal over a deep chain exceeds `RAY_STACK`.
+    let mut pnodes = vec![PointNode { min: [0.0; 3], max: [0.0; 3], first: 0, count: 0 }; depth * 2 + 1];
+    let hi_f32 = (depth + 1) as f32;
+    for level in 0..depth {
+        let parent = if level == 0 { 0 } else { level * 2 - 1 };
+        let left = level * 2 + 1;
+        let right = level * 2 + 2;
+        let lo = level as f32;
+        pnodes[parent] = PointNode { min: [0.0, 0.0, lo], max: [1.0, 1.0, hi_f32], first: left as u32, count: 0 };
+        pnodes[right] = PointNode { min: [0.0, 0.0, lo], max: [1.0, 1.0, lo + 1.0], first: level as u32, count: 1 };
+    }
+    pnodes[depth * 2 - 1] = PointNode { min: [0.0, 0.0, depth as f32], max: [1.0, 1.0, hi_f32], first: depth as u32, count: 1 };
+    let pc = PointCloudIndex { nodes: pnodes, order: (0..=depth as u32).collect(), point_count: depth + 1 };
+    let mut pc_seen = Vec::new();
+    let mut cap = f64::from(depth as u32) + 20.0;
+    pc.visit_near_ray(o, d, 0.5, 0.0, &mut cap, |i, _| pc_seen.push(i));
+    assert_eq!(pc_seen.len(), depth + 1);
+    assert_eq!(pc_seen.last().copied(), Some(0));
+}
+
+#[test]
+fn nearest_pruning_preserves_boundary_ties_nan_hits_and_subnormal_rays() {
+    let boxes: Vec<Aabb3> = (0..128)
+        .map(|i| {
+            let x = f64::from(i % 8);
+            let y = f64::from((i / 8) % 4);
+            let z = f64::from(i / 32);
+            Aabb3 { min: Vec3::new(x, y, z), max: Vec3::new(x + 1.0, y + 1.0, z + 1.0) }
+        })
+        .collect();
+    let bvh = Bvh::try_new(&boxes).unwrap();
+
+    // Shared split boundary at z = 16.0 (t = 16.0) across separate subtrees:
+    // boxes 0..32 stack along Z with identical X/Y centers so every split is along Z.
+    // Right child z=[16,32] hits item 16 at t=16.0; left child z=[0,16] starts at t0=16.0 == bt
+    // and its own child z=[8,16] also starts at t0=16.0 == bound. Both stack-pop pruning and
+    // pre-push slab clamping must keep t0 == bt so lower index 15 wins for both oblique
+    // (all-slabs) and axis-aligned (parallel-slab) rays.
+    let z_boxes: Vec<Aabb3> = (0..32)
+        .map(|k| {
+            let z = f64::from(k);
+            Aabb3 { min: Vec3::new(-10.0, -10.0, z), max: Vec3::new(10.0, 10.0, z + 1.0) }
+        })
+        .collect();
+    let z_bvh = Bvh::try_new(&z_boxes).unwrap();
+    let z_o = Vec3::new(0.0, 0.0, 32.0);
+    for z_d in [Vec3::new(0.0, 0.0, -1.0), Vec3::new(0.125, 0.125, -1.0)] {
+        assert_eq!(z_bvh.nearest(z_o, z_d, |i| (i == 15 || i == 16).then_some(16.0)), Some((16.0, 15)));
+        let mut rem = 10_000;
+        assert_eq!(z_bvh.nearest_bounded(z_o, z_d, &mut rem, |i| (i == 15 || i == 16).then_some(16.0)).unwrap(), Some((16.0, 15)));
+    }
+
+    let o = Vec3::new(0.5, 0.5, 10.0);
+    let d = Vec3::new(0.0, 0.0, -1.0);
+
+    // Strictly farther boxes must be pruned once a front hit is found.
+    let mut tested = 0usize;
+    let front = bvh.nearest(o, d, |i| {
+        tested += 1;
+        (i == 96).then_some(6.2)
+    });
+    assert_eq!(front, Some((6.2, 96)));
+    assert!(tested < 32, "front hit should prune distant boxes along the ray (tested {tested})");
+
+    // A NaN distance from `hit` must not prune subsequent boxes, including on a zero-direction
+    // ray (all three axes parallel, so `t1` stays equal to `best_bound(best)`).
+    let mut saw_zero = false;
+    let _ = bvh.nearest(o, d, |i| {
+        if i == 0 {
+            saw_zero = true;
+        }
+        (i == 96).then_some(f64::NAN)
+    });
+    assert!(saw_zero, "a NaN hit must leave remaining boxes unpruned");
+    let overlap_boxes: Vec<Aabb3> = (0..16).map(|k| Aabb3 { min: Vec3::ZERO, max: Vec3::new(f64::from(k) + 2.0, 1.0, 1.0) }).collect();
+    let overlap_bvh = Bvh::try_new(&overlap_boxes).unwrap();
+    let mut zero_dir_seen = 0usize;
+    let _ = overlap_bvh.nearest(Vec3::new(0.5, 0.5, 0.5), Vec3::ZERO, |i| {
+        zero_dir_seen += 1;
+        (i == 0).then_some(f64::NAN)
+    });
+    assert_eq!(zero_dir_seen, overlap_boxes.len(), "NaN hit on zero-direction ray must not prune remaining subtrees");
+    let mut zero_dir_bounded_seen = 0usize;
+    let mut zero_dir_rem = 10_000;
+    let _ = overlap_bvh.nearest_bounded(Vec3::new(0.5, 0.5, 0.5), Vec3::ZERO, &mut zero_dir_rem, |i| {
+        zero_dir_bounded_seen += 1;
+        (i == 0).then_some(f64::NAN)
+    });
+    assert_eq!(zero_dir_bounded_seen, overlap_boxes.len());
+
+    // Subnormal direction components (1.0 / d overflows to inf) take the parallel-slab path.
+    // Origin on the box face (0.0 * inf = NaN if multiplied by inv) must still hit.
+    let subnormal_d = Vec3::new(1e-320, -1e-320, -1.0);
+    assert_eq!(bvh.nearest(o, subnormal_d, |i| (i == 96).then_some(6.5)), Some((6.5, 96)));
+    assert_eq!(bvh.nearest(Vec3::new(0.0, 0.0, 10.0), subnormal_d, |i| (i == 96).then_some(6.5)), Some((6.5, 96)));
+    // Outside the box along the parallel axis must miss.
+    assert_eq!(bvh.nearest(Vec3::new(50.0, 0.5, 10.0), subnormal_d, |_| Some(1.0)), None);
+    // Oblique ray exercises the all-slabs fast path.
+    let oblique_d = Vec3::new(0.1, 0.1, -1.0).normalized().unwrap();
+    let oblique_o = Vec3::new(0.1, 0.1, 8.0);
+    let oblique_got = bvh.nearest(oblique_o, oblique_d, |i| {
+        let bx = &boxes[i as usize];
+        let t = (bx.center() - oblique_o).dot(oblique_d);
+        (t >= 0.0).then_some(t)
+    });
+    assert!(oblique_got.is_some());
+}
+
+#[test]
+fn try_new_handles_overflowing_centers_coincident_boxes_and_tight_bounds() {
+    let huge = Vec3::new(1e308, 1e308, 1e308);
+    let mut boxes = vec![Aabb3 { min: huge, max: huge }, Aabb3::EMPTY, Aabb3 { min: Vec3::new(f64::NAN, 0.0, 0.0), max: Vec3::new(1.0, 1.0, 1.0) }];
+    // Add > LEAF coincident boxes (zero extent) plus spread boxes.
+    for _ in 0..8 {
+        boxes.push(Aabb3 { min: Vec3::new(2.0, 3.0, 4.0), max: Vec3::new(3.0, 4.0, 5.0) });
+    }
+    for k in 0..20 {
+        let v = f64::from(k);
+        boxes.push(Aabb3 { min: Vec3::new(v, -v, 0.0), max: Vec3::new(v + 0.5, -v + 0.5, 1.0) });
+    }
+    let bvh = Bvh::try_new(&boxes).unwrap();
+    let mut want_bounds = Aabb3::EMPTY;
+    for b in &boxes {
+        if !b.is_empty() && finite(b) {
+            want_bounds = want_bounds.union(b);
+        }
+    }
+    assert_eq!(bvh.bounds(), want_bounds);
+    let mut seen = Vec::new();
+    bvh.visit(|_| true, |i| seen.push(i));
+    seen.sort_unstable();
+    let want_ids: Vec<u32> = boxes.iter().enumerate().filter_map(|(i, b)| (!b.is_empty() && finite(b)).then_some(i as u32)).collect();
+    assert_eq!(seen, want_ids);
+
+    // One box with an overflowing center mixed with > LEAF coincident boxes must leave all finite
+    // centers with zero extent and stay a single leaf (matching `Aabb3::add`, which skips Inf).
+    let mut mixed = vec![Aabb3 { min: huge, max: huge }];
+    for _ in 0..6 {
+        mixed.push(Aabb3 { min: Vec3::new(1.0, 1.0, 1.0), max: Vec3::new(2.0, 2.0, 2.0) });
+    }
+    let single = Bvh::try_new(&mixed).unwrap();
+    assert_eq!(single.nodes.len(), 1, "overflowing center must not inflate finite centre extent");
+}
+
+#[test]
+fn point_cloud_visit_tightens_cap_and_handles_nan_cap_mutation() {
+    let mut vals = Vec::new();
+    for k in 0..300 {
+        vals.extend([0.0f32, 0.0f32, k as f32]);
+    }
+    let index = PointCloudIndex::new(&vals);
+    let mut cap = 500.0;
+    let mut visited = Vec::new();
+    index.visit_near_ray(Vec3::new(0.0, 0.0, -5.0), Vec3::Z, 0.5, 0.0, &mut cap, |i, cur_cap| {
+        visited.push(i);
+        let t = f64::from(i) + 5.0;
+        if t < *cur_cap {
+            *cur_cap = t;
+        }
+    });
+    assert!(visited.contains(&0));
+    assert!(visited.len() <= POINT_LEAF, "tightening max_t should prune sibling and far point leaves (visited {})", visited.len());
+    assert_eq!(cap, 5.0);
+
+    // Hostile callback setting max_t to NaN must terminate cleanly and stop descending unvisited
+    // subtrees (already-stacked siblings may still pop, but child tests fail against a NaN cap).
+    let mut nan_cap = 500.0;
+    let mut nan_visits = 0usize;
+    index.visit_near_ray(Vec3::new(0.0, 0.0, -5.0), Vec3::Z, 0.5, 0.0, &mut nan_cap, |_, cur_cap| {
+        nan_visits += 1;
+        *cur_cap = f64::NAN;
+    });
+    assert!(nan_visits < 300, "NaN cap must stop descending further subtrees ({nan_visits})");
+}
