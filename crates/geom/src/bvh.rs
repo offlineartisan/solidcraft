@@ -15,6 +15,153 @@ use serde::{Deserialize, Serialize};
 /// Most items in a leaf.
 const LEAF: usize = 4;
 
+/// Inline traversal stack capacities: balanced median-split trees have depth ≤ 30 up to
+/// `u32::MAX` items, so a 32-entry ray stack (512 B) and 64-entry index/pair stacks avoid heap
+/// allocation for all normal trees while falling back to a `Vec` on deeper hydrated chains.
+const RAY_STACK: usize = 32;
+const TRAVERSAL_STACK: usize = 64;
+
+/// Inline-first LIFO stack for BVH traversals: avoids per-query heap allocation for normal tree
+/// depths while falling back to a `Vec` when a degenerate or hydrated tree runs deeper.
+struct SmallStack<T, const N: usize> {
+    inline: [T; N],
+    len: usize,
+    overflow: Vec<T>,
+}
+
+impl<T: Copy, const N: usize> SmallStack<T, N> {
+    #[inline]
+    fn new(zero: T) -> Self {
+        Self { inline: [zero; N], len: 0, overflow: Vec::new() }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, value: T) {
+        if let Some(slot) = self.inline.get_mut(self.len) {
+            *slot = value;
+            self.len += 1;
+        } else {
+            self.push_overflow(value);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow(&mut self, value: T) {
+        self.overflow.push(value);
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<T> {
+        if !self.overflow.is_empty() {
+            return self.pop_overflow();
+        }
+        let next = self.len.checked_sub(1)?;
+        self.len = next;
+        self.inline.get(next).copied()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn pop_overflow(&mut self) -> Option<T> {
+        self.overflow.pop()
+    }
+}
+
+/// Precomputed ray slab parameters shared across every node box tested during one ray walk.
+struct RaySlab {
+    o: [f64; 3],
+    inv: [f64; 3],
+    parallel: [bool; 3],
+    all_slabs: bool,
+}
+
+impl RaySlab {
+    #[inline]
+    fn new(o: Vec3, d: Vec3) -> Self {
+        let inv = [1.0 / d.x, 1.0 / d.y, 1.0 / d.z];
+        let parallel = [d.x == 0.0 || !inv[0].is_finite(), d.y == 0.0 || !inv[1].is_finite(), d.z == 0.0 || !inv[2].is_finite()];
+        Self { o: [o.x, o.y, o.z], inv, parallel, all_slabs: !(parallel[0] || parallel[1] || parallel[2]) }
+    }
+
+    /// Where the ray enters `b` grown by `pad` from `0.0` up to `t_max` (must not be NaN).
+    #[inline]
+    fn intersect_padded(&self, b: &Aabb3, pad: f64, t_max: f64) -> Option<f64> {
+        let lo = [b.min.x - pad, b.min.y - pad, b.min.z - pad];
+        let hi = [b.max.x + pad, b.max.y + pad, b.max.z + pad];
+        self.intersect_bounds(lo, hi, t_max)
+    }
+
+    /// Where the ray enters `b` from `0.0` up to `t_max` (must not be NaN).
+    #[inline]
+    fn intersect(&self, b: &Aabb3, t_max: f64) -> Option<f64> {
+        let lo = [b.min.x, b.min.y, b.min.z];
+        let hi = [b.max.x, b.max.y, b.max.z];
+        self.intersect_bounds(lo, hi, t_max)
+    }
+
+    #[inline(always)]
+    fn intersect_bounds(&self, lo: [f64; 3], hi: [f64; 3], t_max: f64) -> Option<f64> {
+        if !self.all_slabs {
+            return self.intersect_parallel(lo, hi, t_max);
+        }
+        let (ax, bx) = ((lo[0] - self.o[0]) * self.inv[0], (hi[0] - self.o[0]) * self.inv[0]);
+        let (ay, by) = ((lo[1] - self.o[1]) * self.inv[1], (hi[1] - self.o[1]) * self.inv[1]);
+        let (az, bz) = ((lo[2] - self.o[2]) * self.inv[2], (hi[2] - self.o[2]) * self.inv[2]);
+        let (nx, fx) = if ax <= bx { (ax, bx) } else { (bx, ax) };
+        let (ny, fy) = if ay <= by { (ay, by) } else { (by, ay) };
+        let (nz, fz) = if az <= bz { (az, bz) } else { (bz, az) };
+        let t0 = 0.0f64.max(nx).max(ny).max(nz);
+        let t1 = t_max.min(fx).min(fy).min(fz);
+        (t0 <= t1).then_some(t0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn intersect_parallel(&self, lo: [f64; 3], hi: [f64; 3], t_max: f64) -> Option<f64> {
+        let (mut t0, mut t1) = (0.0f64, t_max);
+        for k in 0..3 {
+            if self.parallel[k] {
+                if self.o[k] < lo[k] || self.o[k] > hi[k] {
+                    return None;
+                }
+                continue;
+            }
+            let (a, b) = ((lo[k] - self.o[k]) * self.inv[k], (hi[k] - self.o[k]) * self.inv[k]);
+            let (a, b) = if a <= b { (a, b) } else { (b, a) };
+            t0 = t0.max(a);
+            t1 = t1.min(b);
+            if t0 > t1 {
+                return None;
+            }
+        }
+        (t0 <= t1).then_some(t0)
+    }
+}
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum Axis {
+    X = 0,
+    Y = 1,
+    Z = 2,
+}
+
+#[derive(Clone, Copy)]
+struct BuildEntry {
+    index: u32,
+    center: [f64; 3],
+}
+
+/// Upper bound on ray distance for pruning boxes against `best` (a NaN hit prunes nothing).
+#[inline]
+fn best_bound(best: Option<(f64, u32)>) -> f64 {
+    match best {
+        Some((bt, _)) if !bt.is_nan() => bt,
+        _ => f64::INFINITY,
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Node {
@@ -42,67 +189,108 @@ impl Bvh {
     /// or index buffers fails under memory pressure.
     pub fn try_new(boxes: &[Aabb3]) -> Result<Bvh, std::collections::TryReserveError> {
         let count = boxes.len().min(u32::MAX as usize);
-        let mut order: Vec<u32> = Vec::new();
-        order.try_reserve_exact(count)?;
-        for i in 0..count {
-            if boxes.get(i).is_some_and(|b| !b.is_empty() && finite(b)) {
-                order.push(i as u32);
+        let mut entries: Vec<BuildEntry> = Vec::new();
+        entries.try_reserve_exact(count)?;
+        let mut all_centers_finite = true;
+        for (i, b) in boxes.iter().take(count).enumerate() {
+            if !b.is_empty() && finite(b) {
+                let c = b.center();
+                all_centers_finite &= c.is_finite();
+                entries.push(BuildEntry { index: i as u32, center: [c.x, c.y, c.z] });
             }
         }
-        if order.is_empty() {
+        if entries.is_empty() {
             return Ok(Bvh::default());
         }
-        order.shrink_to_fit();
-        let item = |i: u32| boxes.get(i as usize).copied().unwrap_or(Aabb3::EMPTY);
-        let centre = |i: u32| item(i).center();
         let mut nodes: Vec<Node> = Vec::new();
         // A binary tree with at least 1 leaf per `LEAF` items needs roughly `2 * n / LEAF` nodes.
-        nodes.try_reserve((order.len() / LEAF).saturating_mul(2).max(1))?;
+        nodes.try_reserve((entries.len() / LEAF).saturating_mul(2).max(1))?;
         nodes.push(Node { bounds: Aabb3::EMPTY, first: 0, count: 0 });
-        // (node, start, end) in `order` still to be filled in.
+        // (node, start, end) in `entries` still to be filled in.
         let mut todo: Vec<(usize, usize, usize)> = Vec::new();
         todo.try_reserve(64)?;
-        todo.push((0usize, 0usize, order.len()));
-        while let Some((n, start, end)) = todo.pop() {
-            let Some(span) = order.get_mut(start..end) else { continue };
+        todo.push((0usize, 0usize, entries.len()));
+        let leaf_bounds = |span: &[BuildEntry]| {
             let mut bounds = Aabb3::EMPTY;
-            let mut centres = Aabb3::EMPTY;
-            for &i in span.iter() {
-                bounds = bounds.union(&item(i));
-                centres.add(centre(i));
+            for entry in span {
+                if let Some(b) = boxes.get(entry.index as usize) {
+                    bounds = bounds.union(b);
+                }
             }
-            let size = centres.size();
-            let axis = if size.x >= size.y && size.x >= size.z {
-                0
-            } else if size.y >= size.z {
-                1
-            } else {
-                2
-            };
-            let extent = [size.x, size.y, size.z][axis];
-            if span.len() <= LEAF || !(extent > 0.0) {
+            bounds
+        };
+        while let Some((n, start, end)) = todo.pop() {
+            let Some(span) = entries.get_mut(start..end) else { continue };
+            if span.len() <= LEAF {
+                let bounds = leaf_bounds(span);
                 if let Some(node) = nodes.get_mut(n) {
                     *node = Node { bounds, first: start as u32, count: span.len() as u32 };
                 }
                 continue;
             }
-            let key = |i: &u32| {
-                let c = centre(*i);
-                [c.x, c.y, c.z][axis]
+            let (mut cmin, mut cmax) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+            if all_centers_finite {
+                for entry in span.iter() {
+                    let c = entry.center;
+                    cmin = [cmin[0].min(c[0]), cmin[1].min(c[1]), cmin[2].min(c[2])];
+                    cmax = [cmax[0].max(c[0]), cmax[1].max(c[1]), cmax[2].max(c[2])];
+                }
+            } else {
+                for entry in span.iter() {
+                    let c = entry.center;
+                    if c[0].is_finite() && c[1].is_finite() && c[2].is_finite() {
+                        cmin = [cmin[0].min(c[0]), cmin[1].min(c[1]), cmin[2].min(c[2])];
+                        cmax = [cmax[0].max(c[0]), cmax[1].max(c[1]), cmax[2].max(c[2])];
+                    }
+                }
+            }
+            let (sx, sy, sz) = if cmin[0] <= cmax[0] && cmin[1] <= cmax[1] && cmin[2] <= cmax[2] {
+                (cmax[0] - cmin[0], cmax[1] - cmin[1], cmax[2] - cmin[2])
+            } else {
+                (0.0, 0.0, 0.0)
             };
+            let (axis, extent) = if sx >= sy && sx >= sz {
+                (Axis::X, sx)
+            } else if sy >= sz {
+                (Axis::Y, sy)
+            } else {
+                (Axis::Z, sz)
+            };
+            if !(extent > 0.0) {
+                let bounds = leaf_bounds(span);
+                if let Some(node) = nodes.get_mut(n) {
+                    *node = Node { bounds, first: start as u32, count: span.len() as u32 };
+                }
+                continue;
+            }
             let mid = span.len() / 2;
-            span.select_nth_unstable_by(mid, |a, b| key(a).total_cmp(&key(b)));
+            span.select_nth_unstable_by(mid, |a, b| a.center[axis as usize].total_cmp(&b.center[axis as usize]));
             let left = nodes.len();
             nodes.try_reserve(2)?;
             nodes.push(Node { bounds: Aabb3::EMPTY, first: 0, count: 0 });
             nodes.push(Node { bounds: Aabb3::EMPTY, first: 0, count: 0 });
             if let Some(node) = nodes.get_mut(n) {
-                *node = Node { bounds, first: left as u32, count: 0 };
+                *node = Node { bounds: Aabb3::EMPTY, first: left as u32, count: 0 };
             }
             todo.try_reserve(2)?;
             todo.push((left, start, start + mid));
             todo.push((left + 1, start + mid, end));
         }
+        // Children are appended after their parent, so a reverse scan fills every internal box.
+        for idx in (0..nodes.len()).rev() {
+            let Some(&node) = nodes.get(idx) else { continue };
+            if node.count == 0 {
+                let left = node.first as usize;
+                if let (Some(&l), Some(&r)) = (nodes.get(left), nodes.get(left + 1))
+                    && let Some(slot) = nodes.get_mut(idx)
+                {
+                    slot.bounds = l.bounds.union(&r.bounds);
+                }
+            }
+        }
+        let mut order: Vec<u32> = Vec::new();
+        order.try_reserve_exact(entries.len())?;
+        order.extend(entries.into_iter().map(|entry| entry.index));
         Ok(Bvh { nodes, order })
     }
 
@@ -149,10 +337,18 @@ impl Bvh {
 
     /// Calls `item` with every item in a leaf whose box, and every box above it, `enter` accepts.
     pub fn visit(&self, mut enter: impl FnMut(&Aabb3) -> bool, mut item: impl FnMut(u32)) {
-        let mut stack = vec![0usize];
-        while let Some(n) = stack.pop() {
-            let Some(node) = self.nodes.get(n) else { continue };
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = SmallStack::<usize, TRAVERSAL_STACK>::new(0);
+        let mut cur = Some(0usize);
+        while let Some(n) = cur {
+            let Some(node) = self.nodes.get(n) else {
+                cur = stack.pop();
+                continue;
+            };
             if !enter(&node.bounds) {
+                cur = stack.pop();
                 continue;
             }
             if node.count > 0 {
@@ -160,9 +356,10 @@ impl Bvh {
                 for &i in self.order.get(a..b).unwrap_or(&[]) {
                     item(i);
                 }
+                cur = stack.pop();
             } else {
                 stack.push(node.first as usize + 1);
-                stack.push(node.first as usize);
+                cur = Some(node.first as usize);
             }
         }
     }
@@ -175,15 +372,20 @@ impl Bvh {
         if ![o.x, o.y, o.z, d.x, d.y, d.z].iter().all(|v| v.is_finite()) {
             return None;
         }
-        let inv = Vec3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+        let slab = RaySlab::new(o, d);
         let mut best: Option<(f64, u32)> = None;
-        let root = self.nodes.first().and_then(|n| ray_box(o, d, inv, &n.bounds, 0.0))?;
-        let mut stack = vec![(0usize, root)];
-        while let Some((n, t0)) = stack.pop() {
+        let root = self.nodes.first().and_then(|n| slab.intersect(&n.bounds, f64::INFINITY))?;
+        let mut stack = SmallStack::<(usize, f64), RAY_STACK>::new((0, 0.0));
+        let mut cur = Some((0usize, root));
+        while let Some((n, t0)) = cur {
             if best.is_some_and(|(bt, _)| t0 > bt) {
+                cur = stack.pop();
                 continue;
             }
-            let Some(node) = self.nodes.get(n) else { continue };
+            let Some(node) = self.nodes.get(n) else {
+                cur = stack.pop();
+                continue;
+            };
             if node.count > 0 {
                 let (a, b) = (node.first as usize, node.first as usize + node.count as usize);
                 for &i in self.order.get(a..b).unwrap_or(&[]) {
@@ -193,19 +395,27 @@ impl Bvh {
                         best = Some((t, i));
                     }
                 }
+                cur = stack.pop();
                 continue;
             }
+            let bound = best_bound(best);
             let (l, r) = (node.first as usize, node.first as usize + 1);
-            let tl = self.nodes.get(l).and_then(|c| ray_box(o, d, inv, &c.bounds, 0.0));
-            let tr = self.nodes.get(r).and_then(|c| ray_box(o, d, inv, &c.bounds, 0.0));
-            // The nearer child is popped first.
-            match (tl, tr) {
-                (Some(a), Some(b)) if a <= b => stack.extend([(r, b), (l, a)]),
-                (Some(a), Some(b)) => stack.extend([(l, a), (r, b)]),
-                (Some(a), None) => stack.push((l, a)),
-                (None, Some(b)) => stack.push((r, b)),
-                (None, None) => {}
-            }
+            let tl = self.nodes.get(l).and_then(|c| slab.intersect(&c.bounds, bound));
+            let tr = self.nodes.get(r).and_then(|c| slab.intersect(&c.bounds, bound));
+            // The nearer child is entered directly; only the farther sibling goes on the stack.
+            cur = match (tl, tr) {
+                (Some(a), Some(b)) if a <= b => {
+                    stack.push((r, b));
+                    Some((l, a))
+                }
+                (Some(a), Some(b)) => {
+                    stack.push((l, a));
+                    Some((r, b))
+                }
+                (Some(a), None) => Some((l, a)),
+                (None, Some(b)) => Some((r, b)),
+                (None, None) => stack.pop(),
+            };
         }
         best
     }
@@ -223,22 +433,27 @@ impl Bvh {
         if ![o.x, o.y, o.z, d.x, d.y, d.z].iter().all(|value| value.is_finite()) {
             return Ok(None);
         }
-        let inv = Vec3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
-        let test_box = |index: usize, remaining: &mut usize| -> Result<Option<f64>, &'static str> {
+        let slab = RaySlab::new(o, d);
+        let test_box = |index: usize, bound: f64, remaining: &mut usize| -> Result<Option<f64>, &'static str> {
             let Some(node) = self.nodes.get(index) else { return Ok(None) };
             ray_work(remaining)?;
-            Ok(ray_box(o, d, inv, &node.bounds, 0.0))
+            Ok(slab.intersect(&node.bounds, bound))
         };
-        let Some(root) = test_box(0, remaining)? else { return Ok(None) };
+        let Some(root) = test_box(0, f64::INFINITY, remaining)? else { return Ok(None) };
         let mut best: Option<(f64, u32)> = None;
-        let mut stack = vec![(0usize, root)];
-        while let Some((index, distance)) = stack.pop() {
+        let mut stack = SmallStack::<(usize, f64), RAY_STACK>::new((0, 0.0));
+        let mut cur = Some((0usize, root));
+        while let Some((index, distance)) = cur {
             if best.is_some_and(|(best, _)| distance > best) {
+                cur = stack.pop();
                 continue;
             }
             // This node's box examination already paid for this visit, even
             // when an earlier sibling subsequently made its distance obsolete.
-            let Some(node) = self.nodes.get(index) else { continue };
+            let Some(node) = self.nodes.get(index) else {
+                cur = stack.pop();
+                continue;
+            };
             if node.count > 0 {
                 let start = node.first as usize;
                 let end = start.checked_add(node.count as usize).ok_or("bounded raycast leaf index overflowed")?;
@@ -250,19 +465,27 @@ impl Bvh {
                         best = Some((distance, item));
                     }
                 }
+                cur = stack.pop();
                 continue;
             }
+            let bound = best_bound(best);
             let left = node.first as usize;
             let right = left.checked_add(1).ok_or("bounded raycast child index overflowed")?;
-            let a = test_box(left, remaining)?;
-            let b = test_box(right, remaining)?;
-            match (a, b) {
-                (Some(a), Some(b)) if a <= b => stack.extend([(right, b), (left, a)]),
-                (Some(a), Some(b)) => stack.extend([(left, a), (right, b)]),
-                (Some(a), None) => stack.push((left, a)),
-                (None, Some(b)) => stack.push((right, b)),
-                (None, None) => {}
-            }
+            let a = test_box(left, bound, remaining)?;
+            let b = test_box(right, bound, remaining)?;
+            cur = match (a, b) {
+                (Some(a), Some(b)) if a <= b => {
+                    stack.push((right, b));
+                    Some((left, a))
+                }
+                (Some(a), Some(b)) => {
+                    stack.push((left, a));
+                    Some((right, b))
+                }
+                (Some(a), None) => Some((left, a)),
+                (None, Some(b)) => Some((right, b)),
+                (None, None) => stack.pop(),
+            };
         }
         Ok(best)
     }
@@ -276,10 +499,15 @@ impl Bvh {
         if self.nodes.is_empty() || other.nodes.is_empty() {
             return;
         }
-        let mut stack = vec![(0usize, 0usize)];
-        while let Some((i, j)) = stack.pop() {
-            let (Some(a), Some(b)) = (self.nodes.get(i), other.nodes.get(j)) else { continue };
+        let mut stack = SmallStack::<(usize, usize), TRAVERSAL_STACK>::new((0, 0));
+        let mut cur = Some((0usize, 0usize));
+        while let Some((i, j)) = cur {
+            let (Some(a), Some(b)) = (self.nodes.get(i), other.nodes.get(j)) else {
+                cur = stack.pop();
+                continue;
+            };
             if !enter(&a.bounds, &b.bounds) {
+                cur = stack.pop();
                 continue;
             }
             match (a.count > 0, b.count > 0) {
@@ -292,6 +520,7 @@ impl Bvh {
                             item(x, y);
                         }
                     }
+                    cur = stack.pop();
                 }
                 // Split the node that is not a leaf, or the larger one.
                 (leaf_a, leaf_b) => {
@@ -303,11 +532,13 @@ impl Bvh {
                         _ => f64::INFINITY,
                     };
                     let [p, q] = pairs;
-                    // The nearer pair is popped first.
+                    // The nearer pair is entered directly; the farther waits on the stack.
                     if gap(p) <= gap(q) {
-                        stack.extend([q, p]);
+                        stack.push(q);
+                        cur = Some(p);
                     } else {
-                        stack.extend([p, q]);
+                        stack.push(p);
+                        cur = Some(q);
                     }
                 }
             }
@@ -425,29 +656,6 @@ fn ray_work(remaining: &mut usize) -> Result<(), &'static str> {
 
 fn finite(b: &Aabb3) -> bool {
     [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].iter().all(|v| v.is_finite())
-}
-
-/// Where the ray from `o` along `d` (`inv` = 1 / `d` per axis) enters box `b` grown by `pad`,
-/// from 0 on; `None` when it misses or the box lies behind.
-fn ray_box(o: Vec3, d: Vec3, inv: Vec3, b: &Aabb3, pad: f64) -> Option<f64> {
-    let (mut t0, mut t1) = (0.0f64, f64::INFINITY);
-    for (o, d, inv, lo, hi) in [(o.x, d.x, inv.x, b.min.x, b.max.x), (o.y, d.y, inv.y, b.min.y, b.max.y), (o.z, d.z, inv.z, b.min.z, b.max.z)] {
-        let (lo, hi) = (lo - pad, hi + pad);
-        if d == 0.0 || !inv.is_finite() {
-            if o < lo || o > hi {
-                return None;
-            }
-            continue;
-        }
-        let (a, b) = ((lo - o) * inv, (hi - o) * inv);
-        let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        t0 = t0.max(a);
-        t1 = t1.min(b);
-        if t0 > t1 {
-            return None;
-        }
-    }
-    (t0 <= t1).then_some(t0)
 }
 
 /// The farthest any corner of `b` lies along `d` from `o` (0 when the box is behind).
@@ -574,7 +782,8 @@ impl BvhWire {
         let mut covered = Vec::new();
         covered.try_reserve_exact(items).ok()?;
         covered.resize(items, false);
-        let mut pending = vec![(0usize, 0usize)];
+        let mut pending = SmallStack::<(usize, usize), TRAVERSAL_STACK>::new((0, 0));
+        pending.push((0usize, 0usize));
         while let Some((index, depth)) = pending.pop() {
             let seen = visited.get_mut(index)?;
             if *seen || depth > MAX_WIRE_DEPTH {
@@ -802,11 +1011,13 @@ impl MeshIndex {
         if ![a, b, o.x, o.y, o.z, d.x, d.y, d.z].iter().all(|v| v.is_finite()) {
             return;
         }
-        let inv = Vec3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+        let slab = RaySlab::new(o, d);
+        let a_clamped = a.max(0.0);
+        let b_clamped = b.max(0.0);
         self.segments.visit(
             |bx| {
-                let reach = a.max(0.0) + b.max(0.0) * farthest_along(o, d, bx);
-                ray_box(o, d, inv, bx, reach).is_some()
+                let reach = a_clamped + b_clamped * farthest_along(o, d, bx);
+                slab.intersect_padded(bx, reach, f64::INFINITY).is_some()
             },
             |i| {
                 if let Some((e, s)) = self.segment_of.get(i as usize) {
@@ -856,52 +1067,54 @@ pub struct PointCloudIndex {
     point_count: usize,
 }
 
+#[derive(Clone, Copy)]
+struct PointEntry {
+    index: u32,
+    pos: [f32; 3],
+}
+
 impl PointCloudIndex {
     /// Build a hierarchy over `values` (`x, y, z` triples). Non-finite points are left out.
     pub fn new(values: &[f32]) -> PointCloudIndex {
         let point_count = (values.len() / 3).min(u32::MAX as usize);
-        let pt = |i: u32| -> Option<[f32; 3]> {
-            let base = (i as usize).checked_mul(3)?;
-            let s = values.get(base..base.checked_add(3)?)?;
-            let p = [*s.first()?, *s.get(1)?, *s.get(2)?];
-            p.iter().all(|v| v.is_finite()).then_some(p)
-        };
-        let mut order: Vec<u32> = (0..point_count as u32).filter(|&i| pt(i).is_some()).collect();
-        if order.is_empty() {
-            return PointCloudIndex { nodes: Vec::new(), order, point_count };
+        let mut entries: Vec<PointEntry> = Vec::with_capacity(point_count);
+        for (i, &p) in values.as_chunks::<3>().0.iter().take(point_count).enumerate() {
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                entries.push(PointEntry { index: i as u32, pos: p });
+            }
         }
-        let mut nodes = vec![PointNode { min: [0.0; 3], max: [0.0; 3], first: 0, count: 0 }];
-        let mut todo = vec![(0usize, 0usize, order.len())];
+        if entries.is_empty() {
+            return PointCloudIndex { nodes: Vec::new(), order: Vec::new(), point_count };
+        }
+        let mut nodes = Vec::with_capacity((entries.len() / POINT_LEAF).saturating_mul(2).max(1));
+        nodes.push(PointNode { min: [0.0; 3], max: [0.0; 3], first: 0, count: 0 });
+        let mut todo = Vec::with_capacity(64);
+        todo.push((0usize, 0usize, entries.len()));
         while let Some((n, start, end)) = todo.pop() {
-            let Some(span) = order.get_mut(start..end) else { continue };
+            let Some(span) = entries.get_mut(start..end) else { continue };
             let mut min = [f32::INFINITY; 3];
             let mut max = [f32::NEG_INFINITY; 3];
-            for &i in span.iter() {
-                if let Some(p) = pt(i) {
-                    for k in 0..3 {
-                        min[k] = min[k].min(p[k]);
-                        max[k] = max[k].max(p[k]);
-                    }
-                }
+            for entry in span.iter() {
+                let p = entry.pos;
+                min = [min[0].min(p[0]), min[1].min(p[1]), min[2].min(p[2])];
+                max = [max[0].max(p[0]), max[1].max(p[1]), max[2].max(p[2])];
             }
             let size = [max[0] - min[0], max[1] - min[1], max[2] - min[2]];
-            let axis = if size[0] >= size[1] && size[0] >= size[2] {
-                0
+            let (axis, extent) = if size[0] >= size[1] && size[0] >= size[2] {
+                (Axis::X, size[0])
             } else if size[1] >= size[2] {
-                1
+                (Axis::Y, size[1])
             } else {
-                2
+                (Axis::Z, size[2])
             };
-            let extent = size[axis];
             if span.len() <= POINT_LEAF || !(extent > 0.0 && extent.is_finite()) {
                 if let Some(node) = nodes.get_mut(n) {
                     *node = PointNode { min, max, first: start as u32, count: span.len() as u32 };
                 }
                 continue;
             }
-            let key = |i: &u32| pt(*i).map_or(0.0f32, |p| p[axis]);
             let mid = span.len() / 2;
-            span.select_nth_unstable_by(mid, |a, b| key(a).total_cmp(&key(b)));
+            span.select_nth_unstable_by(mid, |a, b| a.pos[axis as usize].total_cmp(&b.pos[axis as usize]));
             let left = nodes.len();
             nodes.push(PointNode { min: [0.0; 3], max: [0.0; 3], first: 0, count: 0 });
             nodes.push(PointNode { min: [0.0; 3], max: [0.0; 3], first: 0, count: 0 });
@@ -911,6 +1124,7 @@ impl PointCloudIndex {
             todo.push((left, start, start + mid));
             todo.push((left + 1, start + mid, end));
         }
+        let order = entries.into_iter().map(|entry| entry.index).collect();
         PointCloudIndex { nodes, order, point_count }
     }
 
@@ -928,8 +1142,11 @@ impl PointCloudIndex {
         }
         let a = a.max(0.0);
         let b = b.max(0.0);
-        let inv = Vec3::new(1.0 / d.x, 1.0 / d.y, 1.0 / d.z);
+        let slab = RaySlab::new(o, d);
         let test = |n: usize, cap: f64| -> Option<f64> {
+            if !(cap >= 0.0) {
+                return None;
+            }
             let bx = self.nodes.get(n)?.aabb();
             let near = nearest_along(o, d, &bx);
             if near > cap {
@@ -940,39 +1157,60 @@ impl PointCloudIndex {
                 return None;
             }
             let reach = a + b * far;
-            let enter = ray_box(o, d, inv, &bx, reach)?;
-            (enter <= cap + reach).then_some(enter)
+            slab.intersect_padded(&bx, reach, cap + reach)
         };
         let Some(root_t) = test(0, *max_t) else { return };
-        let mut stack = vec![(0usize, root_t)];
-        while let Some((n, enter)) = stack.pop() {
-            let Some(node) = self.nodes.get(n) else { continue };
-            let bx = node.aabb();
-            if nearest_along(o, d, &bx) > *max_t {
+        let mut stack = SmallStack::<(usize, f64), RAY_STACK>::new((0, 0.0));
+        let mut cur = Some((0usize, root_t));
+        let mut from_stack = false;
+        while let Some((n, enter)) = cur {
+            let Some(node) = self.nodes.get(n) else {
+                cur = stack.pop();
+                from_stack = true;
                 continue;
-            }
-            let far = farthest_along(o, d, &bx).min(*max_t);
-            let reach = a + b * far.max(0.0);
-            if enter > *max_t + reach {
-                continue;
+            };
+            if from_stack {
+                let bx = node.aabb();
+                if nearest_along(o, d, &bx) > *max_t {
+                    cur = stack.pop();
+                    continue;
+                }
+                let far = farthest_along(o, d, &bx).min(*max_t);
+                let reach = a + b * far.max(0.0);
+                if enter > *max_t + reach {
+                    cur = stack.pop();
+                    continue;
+                }
             }
             if node.count > 0 {
                 let (lo, hi) = (node.first as usize, node.first as usize + node.count as usize);
                 for &i in self.order.get(lo..hi).unwrap_or(&[]) {
                     visit(i, max_t);
                 }
+                cur = stack.pop();
+                from_stack = true;
                 continue;
             }
             let (l, r) = (node.first as usize, node.first as usize + 1);
             let tl = test(l, *max_t);
             let tr = test(r, *max_t);
-            match (tl, tr) {
-                (Some(x), Some(y)) if x <= y => stack.extend([(r, y), (l, x)]),
-                (Some(x), Some(y)) => stack.extend([(l, x), (r, y)]),
-                (Some(x), None) => stack.push((l, x)),
-                (None, Some(y)) => stack.push((r, y)),
-                (None, None) => {}
-            }
+            from_stack = false;
+            cur = match (tl, tr) {
+                (Some(x), Some(y)) if x <= y => {
+                    stack.push((r, y));
+                    Some((l, x))
+                }
+                (Some(x), Some(y)) => {
+                    stack.push((l, x));
+                    Some((r, y))
+                }
+                (Some(x), None) => Some((l, x)),
+                (None, Some(y)) => Some((r, y)),
+                (None, None) => {
+                    from_stack = true;
+                    stack.pop()
+                }
+            };
         }
     }
 }
